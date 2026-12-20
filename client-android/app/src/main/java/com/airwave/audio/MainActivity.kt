@@ -18,10 +18,13 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +35,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -98,12 +102,14 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @SuppressLint("BatteryLife")
 @Composable
 private fun AirWaveScreen(store: SettingsStore) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val manualConnectRequester = remember { BringIntoViewRequester() }
 
     var manualIp by remember { mutableStateOf(store.lastHost) }
     var manualPort by remember { mutableStateOf(store.lastPort.toString()) }
@@ -188,7 +194,7 @@ private fun AirWaveScreen(store: SettingsStore) {
         modifier = Modifier
             .fillMaxSize()
             .background(BgBlack)
-            .systemBarsPadding()
+            .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -397,88 +403,108 @@ private fun AirWaveScreen(store: SettingsStore) {
         }
 
         // Manual Connect Card
-        FlatCard {
-            Text(
-                text = "Manual Connect",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = AccentWhite,
-                maxLines = 1
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = manualIp,
-                    onValueChange = { input ->
-                        // If user pastes "192.168.1.8:48100" from the Windows Copy IP:Port button, split it automatically
-                        val (parsedHost, parsedPort) = ServerDiscovery.parseEndpointInput(input, manualPort)
-                        manualIp = parsedHost
-                        if (input.contains(':') && parsedPort != null) {
-                            manualPort = parsedPort.toString()
-                        }
-                    },
-                    label = { Text("IP Address", maxLines = 1) },
-                    placeholder = { Text("192.168.1.8") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1.7f),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AccentWhite,
-                        unfocusedBorderColor = BorderColor,
-                        focusedLabelColor = AccentWhite,
-                        unfocusedLabelColor = TextMuted,
-                        cursorColor = AccentWhite
-                    )
-                )
-                OutlinedTextField(
-                    value = manualPort,
-                    onValueChange = { manualPort = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("Port", maxLines = 1) },
-                    placeholder = { Text("48100") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AccentWhite,
-                        unfocusedBorderColor = BorderColor,
-                        focusedLabelColor = AccentWhite,
-                        unfocusedLabelColor = TextMuted,
-                        cursorColor = AccentWhite
-                    )
-                )
-            }
-
-            if (!statusMessage.isNullOrBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(statusMessage!!, fontSize = 12.sp, color = TextMuted)
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(AccentWhite)
-                    .clickable {
-                        val (ip, parsedPort) = ServerDiscovery.parseEndpointInput(manualIp, manualPort)
-                        val port = parsedPort ?: 48100
-                        val knownName = servers.firstOrNull { it.endpoint == "$ip:$port" }?.name
-                            ?: store.lastServerName.takeIf { store.lastHost == ip }
-                            ?: "$ip:$port"
-                        connectTo(ip, port, knownName)
-                    }
-                    .padding(vertical = 12.dp),
-                contentAlignment = Alignment.Center
-            ) {
+        Box(modifier = Modifier.bringIntoViewRequester(manualConnectRequester)) {
+            FlatCard {
                 Text(
-                    text = "Connect",
+                    text = "Manual Connect",
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = BgBlack,
+                    fontWeight = FontWeight.Medium,
+                    color = AccentWhite,
                     maxLines = 1
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = manualIp,
+                        onValueChange = { input ->
+                            // If user pastes "192.168.1.8:48100" from the Windows Copy IP:Port button, split it automatically
+                            val (parsedHost, parsedPort) = ServerDiscovery.parseEndpointInput(input, manualPort)
+                            manualIp = parsedHost
+                            if (input.contains(':') && parsedPort != null) {
+                                manualPort = parsedPort.toString()
+                            }
+                        },
+                        label = { Text("IP Address", maxLines = 1) },
+                        placeholder = { Text("192.168.1.8") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1.7f)
+                            .onFocusChanged { fs ->
+                                if (fs.isFocused) {
+                                    scope.launch {
+                                        delay(220)
+                                        manualConnectRequester.bringIntoView()
+                                    }
+                                }
+                            },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentWhite,
+                            unfocusedBorderColor = BorderColor,
+                            focusedLabelColor = AccentWhite,
+                            unfocusedLabelColor = TextMuted,
+                            cursorColor = AccentWhite
+                        )
+                    )
+                    OutlinedTextField(
+                        value = manualPort,
+                        onValueChange = { manualPort = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Port", maxLines = 1) },
+                        placeholder = { Text("48100") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { fs ->
+                                if (fs.isFocused) {
+                                    scope.launch {
+                                        delay(220)
+                                        manualConnectRequester.bringIntoView()
+                                    }
+                                }
+                            },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentWhite,
+                            unfocusedBorderColor = BorderColor,
+                            focusedLabelColor = AccentWhite,
+                            unfocusedLabelColor = TextMuted,
+                            cursorColor = AccentWhite
+                        )
+                    )
+                }
+
+                if (!statusMessage.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(statusMessage!!, fontSize = 12.sp, color = TextMuted)
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AccentWhite)
+                        .clickable {
+                            val (ip, parsedPort) = ServerDiscovery.parseEndpointInput(manualIp, manualPort)
+                            val port = parsedPort ?: 48100
+                            val knownName = servers.firstOrNull { it.endpoint == "$ip:$port" }?.name
+                                ?: store.lastServerName.takeIf { store.lastHost == ip }
+                                ?: "$ip:$port"
+                            connectTo(ip, port, knownName)
+                        }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Connect",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BgBlack,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
