@@ -86,5 +86,24 @@ gradle assembleDebug
 ### Shared Core Tests & E2E Simulation
 ```bash
 g++ -std=c++20 -O2 -Ishared shared/tests/core_tests.cpp -o /tmp/core_tests && /tmp/core_tests
+g++ -std=c++20 -O2 -Ishared shared/tests/discovery_edge_tests.cpp -o /tmp/discovery_edge_tests && /tmp/discovery_edge_tests
 g++ -std=c++20 -O2 -Ishared shared/tests/e2e_opus_sim.cpp -lopus -o /tmp/e2e_opus_sim && /tmp/e2e_opus_sim
 ```
+
+## CI & Automated Releases
+
+`.github/workflows/ci-release.yml` automatically:
+1. Runs all C++ unit, discovery edge-case, and E2E 2.4 GHz simulation tests.
+2. Cross-compiles standalone `AirWaveServer.exe` and builds `AirWave-android.apk`.
+3. Publishes a GitHub Release with `AirWaveServer.exe`, `AirWave-android.apk`, and `SHA256SUMS.txt` whenever you push a `v*` tag (or run **Actions → CI & Release → Run workflow** with a release tag):
+   ```bash
+   git tag v1.0.1
+   git push origin v1.0.1
+   ```
+
+To produce signed release APKs in CI instead of debug-signed APKs, add these GitHub repository secrets:
+- `ANDROID_KEYSTORE_BASE64` (`base64 -w0 release.keystore`)
+- `KEYSTORE_PASSWORD`
+- `KEY_ALIAS`
+- `KEY_PASSWORD`
+
