@@ -103,7 +103,7 @@ g++ -std=c++20 -O2 -Ishared shared/tests/e2e_opus_sim.cpp -lopus -o /tmp/e2e_opu
 
 To produce signed release APKs in CI instead of debug-signed APKs, add these GitHub repository secrets:
 - `ANDROID_KEYSTORE_BASE64` (`base64 -w0 release.keystore`)
-- `KEYSTORE_PASSWORD`
-- `KEY_ALIAS`
-- `KEY_PASSWORD`
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`
 
