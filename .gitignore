@@ -1,0 +1,27 @@
+# Build outputs
+build-win/
+build/
+client-android/.gradle/
+client-android/build/
+client-android/app/build/
+client-android/app/.cxx/
+client-android/local.properties
+
+# Binaries & temp
+*.exe
+*.apk
+*.aab
+*.so
+*.o
+*.obj
+*.a
+*.res
+*.log
+*.ini
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
