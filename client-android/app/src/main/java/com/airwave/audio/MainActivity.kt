@@ -41,7 +41,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -113,7 +112,8 @@ private fun AirWaveScreen(store: SettingsStore) {
 
     var manualIp by remember { mutableStateOf(store.lastHost) }
     var manualPort by remember { mutableStateOf(store.lastPort.toString()) }
-    var targetLatency by remember { mutableStateOf(store.targetLatencyMs.toFloat()) }
+    var wifiTargetLatency by remember { mutableStateOf(store.targetLatencyMs.toFloat()) }
+    var usbTargetLatency by remember { mutableStateOf(store.usbTargetLatencyMs.toFloat()) }
     var servers by remember { mutableStateOf<List<DiscoveredServer>>(emptyList()) }
     var scanning by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -121,17 +121,27 @@ private fun AirWaveScreen(store: SettingsStore) {
     var isRunning by remember { mutableStateOf(AudioClientService.isServiceRunning) }
     var activeEndpoint by remember { mutableStateOf(AudioClientService.currentEndpoint) }
     var activeName by remember { mutableStateOf(AudioClientService.currentServerLabel) }
+    var activeIsUsb by remember { mutableStateOf(AudioClientService.currentIsUsb) }
+    var usbTetherUp by remember { mutableStateOf(ServerDiscovery.isUsbTetheringActive()) }
 
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }
     var batteryOptimized by remember {
         mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) == false)
     }
 
+    // Use USB low-latency slider when connected over USB or when idle with USB tethering on
+    val sliderIsUsb = if (isRunning) activeIsUsb else usbTetherUp
+    val currentSliderValue = if (sliderIsUsb) usbTargetLatency else wifiTargetLatency
+    val sliderMin = if (sliderIsUsb) 10f else 20f
+    val sliderMax = if (sliderIsUsb) 60f else 100f
+
     fun refreshDiscovery() {
         if (scanning) return
         scanning = true
+        usbTetherUp = ServerDiscovery.isUsbTetheringActive()
         scope.launch {
             servers = ServerDiscovery.scan(context)
+            usbTetherUp = ServerDiscovery.isUsbTetheringActive()
             scanning = false
         }
     }
@@ -140,6 +150,8 @@ private fun AirWaveScreen(store: SettingsStore) {
         isRunning = AudioClientService.isServiceRunning
         activeEndpoint = AudioClientService.currentEndpoint
         activeName = AudioClientService.currentServerLabel
+        activeIsUsb = AudioClientService.currentIsUsb
+        usbTetherUp = ServerDiscovery.isUsbTetheringActive()
     }
 
     fun clearAfterDisconnect(reason: String?) {
@@ -147,13 +159,14 @@ private fun AirWaveScreen(store: SettingsStore) {
         isRunning = false
         activeEndpoint = ""
         activeName = ""
+        activeIsUsb = false
         if (!reason.isNullOrBlank()) {
             statusMessage = reason
         }
         refreshDiscovery()
     }
 
-    fun connectTo(host: String, port: Int, displayName: String) {
+    fun connectTo(host: String, port: Int, displayName: String, isUsb: Boolean) {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) {
             statusMessage = "Enter a valid IP address"
@@ -164,6 +177,8 @@ private fun AirWaveScreen(store: SettingsStore) {
             return
         }
         val label = displayName.ifBlank { "$cleanHost:$port" }
+        val chosenLatency = (if (isUsb) usbTargetLatency else wifiTargetLatency).roundToInt()
+
         store.lastHost = cleanHost
         store.lastPort = port
         store.lastServerName = label
@@ -171,11 +186,11 @@ private fun AirWaveScreen(store: SettingsStore) {
         manualPort = port.toString()
         statusMessage = null
 
-        AudioClientService.start(context, cleanHost, port, label, targetLatency.roundToInt())
+        AudioClientService.start(context, cleanHost, port, label, chosenLatency, isUsb)
         syncActiveState()
     }
 
-    // Check battery opt and resync on resume; only auto-scan when idle to save Wi-Fi airtime
+    // Check battery opt, USB tethering status, and resync on resume; only auto-scan when idle
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -217,8 +232,12 @@ private fun AirWaveScreen(store: SettingsStore) {
                     maxLines = 1
                 )
                 Text(
-                    text = if (isRunning && activeName.isNotBlank()) "Connected · $activeName"
-                    else "PC Audio Stream",
+                    text = if (isRunning && activeName.isNotBlank()) {
+                        val mode = if (activeIsUsb) "USB" else "Wi-Fi"
+                        "$mode · $activeName"
+                    } else {
+                        "PC Audio Stream"
+                    },
                     fontSize = 13.sp,
                     color = TextMuted
                 )
@@ -254,12 +273,13 @@ private fun AirWaveScreen(store: SettingsStore) {
             ActiveStreamCard(
                 serverLabel = activeName.ifBlank { "PC Server" },
                 endpoint = activeEndpoint,
+                isUsb = activeIsUsb,
                 onStop = { clearAfterDisconnect(null) },
                 onServerDisconnected = { reason -> clearAfterDisconnect(reason) }
             )
         }
 
-        // Target Buffer Slider
+        // Target Buffer Slider (automatically adapts range & saved default for USB vs Wi-Fi)
         FlatCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -267,15 +287,14 @@ private fun AirWaveScreen(store: SettingsStore) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Target Buffer",
+                    text = if (sliderIsUsb) "Target Buffer (USB)" else "Target Buffer (Wi-Fi)",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = AccentWhite,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = "${targetLatency.roundToInt()} ms",
+                    text = "${currentSliderValue.roundToInt()} ms",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AccentWhite,
@@ -284,14 +303,21 @@ private fun AirWaveScreen(store: SettingsStore) {
                 )
             }
             Slider(
-                value = targetLatency,
+                value = currentSliderValue.coerceIn(sliderMin, sliderMax),
                 onValueChange = {
-                    targetLatency = it
                     val ms = it.roundToInt()
-                    store.targetLatencyMs = ms
-                    if (isRunning) NativeAudioBridge.setTargetLatencyMs(ms)
+                    if (sliderIsUsb) {
+                        usbTargetLatency = it
+                        store.usbTargetLatencyMs = ms
+                    } else {
+                        wifiTargetLatency = it
+                        store.targetLatencyMs = ms
+                    }
+                    if (isRunning && activeIsUsb == sliderIsUsb) {
+                        NativeAudioBridge.setTargetLatencyMs(ms)
+                    }
                 },
-                valueRange = 20f..100f,
+                valueRange = sliderMin..sliderMax,
                 colors = SliderDefaults.colors(
                     thumbColor = AccentWhite,
                     activeTrackColor = AccentWhite,
@@ -302,9 +328,51 @@ private fun AirWaveScreen(store: SettingsStore) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("20 ms", fontSize = 11.sp, color = TextMuted)
-                Text("40 ms recommended", fontSize = 11.sp, color = TextMuted)
-                Text("100 ms", fontSize = 11.sp, color = TextMuted)
+                Text("${sliderMin.roundToInt()} ms", fontSize = 11.sp, color = TextMuted)
+                Text(
+                    if (sliderIsUsb) "15 ms recommended" else "40 ms recommended",
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
+                Text("${sliderMax.roundToInt()} ms", fontSize = 11.sp, color = TextMuted)
+            }
+        }
+
+        // USB Tethering shortcut card
+        FlatCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (usbTetherUp) "USB Tethering Active" else "USB Tethering",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AccentWhite
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = if (usbTetherUp) "Ultra-low latency cable link ready. Tap Scan if PC isn't listed."
+                        else "Use a USB cable for ultra-low latency with zero Wi-Fi drops.",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                }
+                Text(
+                    text = if (usbTetherUp) "Settings" else "Enable",
+                    color = AccentWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .border(1.dp, BorderColor, RoundedCornerShape(8.dp))
+                        .clickable { ServerDiscovery.openTetheringSettings(context) }
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                )
             }
         }
 
@@ -320,9 +388,7 @@ private fun AirWaveScreen(store: SettingsStore) {
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = AccentWhite,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = if (scanning) "Scanning..." else "Scan",
@@ -342,7 +408,7 @@ private fun AirWaveScreen(store: SettingsStore) {
 
             if (servers.isEmpty()) {
                 Text(
-                    text = if (scanning) "Searching your Wi-Fi network..."
+                    text = if (scanning) "Searching Wi-Fi and USB tethering..."
                     else "No PCs found. Tap Scan to refresh, or connect manually below.",
                     fontSize = 12.sp,
                     color = TextMuted,
@@ -362,7 +428,7 @@ private fun AirWaveScreen(store: SettingsStore) {
                                     else Modifier
                                 )
                                 .clickable(enabled = !isConnectedHere) {
-                                    connectTo(server.host, server.audioPort, server.name)
+                                    connectTo(server.host, server.audioPort, server.name, server.isUsb)
                                 }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -383,7 +449,8 @@ private fun AirWaveScreen(store: SettingsStore) {
                                 )
                                 Spacer(Modifier.height(1.dp))
                                 Text(
-                                    text = "${server.bitrateKbps} kbps",
+                                    text = if (server.isUsb) "USB · ${server.bitrateKbps} kbps"
+                                    else "Wi-Fi · ${server.bitrateKbps} kbps",
                                     fontSize = 12.sp,
                                     color = TextMuted
                                 )
@@ -420,7 +487,6 @@ private fun AirWaveScreen(store: SettingsStore) {
                     OutlinedTextField(
                         value = manualIp,
                         onValueChange = { input ->
-                            // If user pastes "192.168.1.8:48100" from the Windows Copy IP:Port button, split it automatically
                             val (parsedHost, parsedPort) = ServerDiscovery.parseEndpointInput(input, manualPort)
                             manualIp = parsedHost
                             if (input.contains(':') && parsedPort != null) {
@@ -428,7 +494,7 @@ private fun AirWaveScreen(store: SettingsStore) {
                             }
                         },
                         label = { Text("IP Address", maxLines = 1) },
-                        placeholder = { Text("192.168.1.8") },
+                        placeholder = { Text("192.168.42.45") },
                         singleLine = true,
                         modifier = Modifier
                             .weight(1.7f)
@@ -489,10 +555,12 @@ private fun AirWaveScreen(store: SettingsStore) {
                         .clickable {
                             val (ip, parsedPort) = ServerDiscovery.parseEndpointInput(manualIp, manualPort)
                             val port = parsedPort ?: 48100
-                            val knownName = servers.firstOrNull { it.endpoint == "$ip:$port" }?.name
+                            val matched = servers.firstOrNull { it.endpoint == "$ip:$port" }
+                            val knownName = matched?.name
                                 ?: store.lastServerName.takeIf { store.lastHost == ip }
                                 ?: "$ip:$port"
-                            connectTo(ip, port, knownName)
+                            val isUsb = matched?.isUsb ?: ServerDiscovery.isHostOnUsb(ip)
+                            connectTo(ip, port, knownName, isUsb)
                         }
                         .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
@@ -520,11 +588,10 @@ private fun AirWaveScreen(store: SettingsStore) {
                             text = "Unrestricted Battery",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
-                            color = AccentWhite,
-                            maxLines = 1
+                            color = AccentWhite
                         )
                         Text(
-                            text = "Keeps Wi-Fi awake with screen off.",
+                            text = "Keeps audio and network awake with screen off.",
                             fontSize = 12.sp,
                             color = TextMuted
                         )
@@ -563,6 +630,7 @@ private fun AirWaveScreen(store: SettingsStore) {
 private fun ActiveStreamCard(
     serverLabel: String,
     endpoint: String,
+    isUsb: Boolean,
     onStop: () -> Unit,
     onServerDisconnected: (String?) -> Unit
 ) {
@@ -571,7 +639,6 @@ private fun ActiveStreamCard(
     var hasEverRun by remember { mutableStateOf(false) }
 
     LaunchedEffect(endpoint) {
-        // Give the background service thread a brief moment to launch native client
         delay(250)
         while (true) {
             if (!AudioClientService.isServiceRunning) {
@@ -610,14 +677,15 @@ private fun ActiveStreamCard(
                     fontSize = 13.sp,
                     color = TextMuted
                 )
-                if (stats.bitrateKbps > 0) {
-                    Spacer(Modifier.height(1.dp))
-                    Text(
-                        text = "${stats.bitrateKbps} kbps",
-                        fontSize = 12.sp,
-                        color = TextMuted
-                    )
-                }
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = buildString {
+                        append(if (isUsb) "USB" else "Wi-Fi")
+                        if (stats.bitrateKbps > 0) append(" · ${stats.bitrateKbps} kbps")
+                    },
+                    fontSize = 12.sp,
+                    color = TextMuted
+                )
             }
             Box(
                 modifier = Modifier
@@ -640,7 +708,7 @@ private fun ActiveStreamCard(
         Spacer(Modifier.height(14.dp))
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatCell("RTT", "${stats.rttMs.roundToInt()} ms", Modifier.weight(1f))
+            StatCell("RTT", "${"%.1f".format(stats.rttMs)} ms", Modifier.weight(1f))
             StatCell("Jitter", "${"%.1f".format(stats.jitterMs)} ms", Modifier.weight(1f))
             StatCell("Buffer", "${stats.bufferMs.roundToInt()} ms", Modifier.weight(1f))
         }

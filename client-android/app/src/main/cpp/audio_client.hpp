@@ -46,7 +46,8 @@ public:
     bool start(const std::string& host,
                uint16_t port,
                const std::string& device_name,
-               uint16_t target_latency_ms);
+               uint16_t target_latency_ms,
+               bool is_usb = false);
     void stop();
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
@@ -73,6 +74,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
+    std::atomic<bool> is_usb_{false};
     std::atomic<uint16_t> target_latency_ms_{35};
     std::atomic<float> volume_{1.0f};
     std::atomic<bool> restart_stream_{false};

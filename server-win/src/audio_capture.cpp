@@ -171,8 +171,8 @@ void WasapiLoopbackCapture::capture_thread_main(std::string device_id) {
         }
 
         if (SUCCEEDED(hr) && audio_client) {
-            // 20 ms requested buffer duration (100-nanosecond units)
-            const REFERENCE_TIME hns_buffer = 200000;
+            // 10 ms requested buffer duration (matches native Windows shared-mode quantum)
+            const REFERENCE_TIME hns_buffer = 100000;
             const DWORD base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
                                      AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                      AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;

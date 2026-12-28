@@ -44,7 +44,7 @@ uint64_t AudioClient::monotonic_us() {
 }
 
 void AudioClient::set_target_latency_ms(uint16_t ms) {
-    const uint16_t clamped = std::clamp<uint16_t>(ms, 20, 100);
+    const uint16_t clamped = std::clamp<uint16_t>(ms, 10, 100);
     target_latency_ms_.store(clamped, std::memory_order_relaxed);
 }
 
@@ -85,10 +85,11 @@ bool AudioClient::open_oboe_stream() {
         return false;
     }
 
-    // 3x burst buffer prevents hardware XRuns on built-in speakers while keeping ~8-12 ms HW latency
+    // Use 2x burst over zero-loss USB tethering (~8 ms HW) and 3x burst over Wi-Fi (~12 ms HW)
     const int32_t burst = stream_->getFramesPerBurst();
     if (burst > 0) {
-        stream_->setBufferSizeInFrames(burst * 3);
+        const int32_t mult = is_usb_.load(std::memory_order_relaxed) ? 2 : 3;
+        stream_->setBufferSizeInFrames(burst * mult);
     }
 
     oboe_burst_frames_.store(burst, std::memory_order_relaxed);
@@ -156,9 +157,11 @@ oboe::DataCallbackResult AudioClient::onAudioReady(oboe::AudioStream*,
 bool AudioClient::start(const std::string& host,
                         uint16_t port,
                         const std::string& device_name,
-                        uint16_t target_latency_ms) {
+                        uint16_t target_latency_ms,
+                        bool is_usb) {
     stop();
 
+    is_usb_.store(is_usb, std::memory_order_relaxed);
     device_name_ = device_name.empty() ? "Android Device" : device_name;
     set_target_latency_ms(target_latency_ms);
     {
@@ -176,7 +179,9 @@ bool AudioClient::start(const std::string& host,
     restart_stream_.store(false, std::memory_order_release);
 
     ring_buffer_.clear();
-    jitter_buffer_.set_base_target_ms(target_latency_ms_.load(std::memory_order_relaxed));
+    const uint16_t req = target_latency_ms_.load(std::memory_order_relaxed);
+    const uint32_t init_jb = is_usb ? (req > 10 ? (req - 5) : 5u) : (req > 25 ? (req - 15) : 10u);
+    jitter_buffer_.set_base_target_ms(init_jb);
     jitter_buffer_.reset();
     resampler_.reset();
 
@@ -260,9 +265,13 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
     tv.tv_usec = 4000; // 4 ms poll wake-up for timely 5 ms jitter-buffer drain
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    const bool usb_mode = is_usb_.load(std::memory_order_relaxed);
+    const uint16_t ctrl_flags = usb_mode ? ControlFlags::kTransportUsb : 0;
+
     auto send_hello = [&]() {
         ControlPacket p;
         p.type = ControlType::Hello;
+        p.flags = ctrl_flags;
         p.client_id = client_id_;
         p.requested_latency_ms = target_latency_ms_.load(std::memory_order_relaxed);
         p.name = device_name_;
@@ -289,18 +298,18 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
     std::array<float, kFrameSamples * kChannels> pcm_frame{};
     std::array<float, (kFrameSamples + 16) * kChannels> resampled{};
 
-    // Use a 2 ms poll timeout on the first recvfrom; subsequent drains use MSG_DONTWAIT
-    // so continuous packet bursts can NEVER starve the audio decode loop.
+    // Use a 1 ms poll on USB (ultra-low latency) or 2 ms on Wi-Fi; subsequent drains use MSG_DONTWAIT
     timeval tv_poll = {};
     tv_poll.tv_sec = 0;
-    tv_poll.tv_usec = 2000;
+    tv_poll.tv_usec = usb_mode ? 1000 : 2000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv_poll, sizeof(tv_poll));
 
-    // Keep ring buffer lean (~15 ms) and let the jitter buffer hold the rest of target latency.
-    constexpr double kRingTargetMs = 15.0;
-    constexpr double kRingTargetFrames = (kRingTargetMs * static_cast<double>(kSampleRate)) / 1000.0; // 720
-    constexpr size_t kRingMaxFrames = 1440; // 30 ms max in decoded ring buffer
-    constexpr size_t kRingLowWaterFrames = 480; // 10 ms — only allow PLC when running below this
+    // Leaner decoded ring cushion on USB (5 ms target) vs Wi-Fi (15 ms target)
+    const double ring_target_ms = usb_mode ? 5.0 : 15.0;
+    const double ring_target_frames = (ring_target_ms * static_cast<double>(kSampleRate)) / 1000.0;
+    const size_t ring_max_frames = usb_mode ? 480u : 1440u;       // 10 ms USB / 30 ms Wi-Fi
+    const size_t ring_low_water_frames = usb_mode ? 192u : 480u;  // 4 ms USB / 10 ms Wi-Fi
+    const size_t ring_hard_cap = usb_mode ? 1920u : 3840u;        // 40 ms USB / 80 ms Wi-Fi
 
     bool server_exited = false;
     bool timed_out = false;
@@ -310,12 +319,14 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
             open_oboe_stream();
         }
 
-        // Split user slider target into ring cushion (15 ms) + adaptive jitter buffer
+        // Split user slider target into ring cushion + adaptive jitter buffer
         const uint16_t user_target_ms = target_latency_ms_.load(std::memory_order_relaxed);
-        const uint32_t jb_base_ms = user_target_ms > 25 ? (user_target_ms - 15) : 10u;
+        const uint32_t jb_base_ms = usb_mode
+            ? (user_target_ms > 10 ? (user_target_ms - 5) : 5u)
+            : (user_target_ms > 25 ? (user_target_ms - 15) : 10u);
         jitter_buffer_.set_base_target_ms(jb_base_ms);
 
-        // Read up to 1 packet waiting max 2 ms, then drain up to 15 more with MSG_DONTWAIT
+        // Read up to 1 packet waiting max 1-2 ms, then drain up to 15 more with MSG_DONTWAIT
         for (int rx_iter = 0; rx_iter < 16 && running_.load(std::memory_order_acquire); ++rx_iter) {
             sockaddr_in from = {};
             socklen_t from_len = sizeof(from);
@@ -372,18 +383,16 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
 
         // Hard safety cap: if OS stalled and ring buffer swelled way past target, trim cleanly
         size_t cur_ring_frames = ring_buffer_.available_read() / kChannels;
-        if (cur_ring_frames > 3840) { // > 80 ms in decoded ring
-            const size_t drop_frames = cur_ring_frames - static_cast<size_t>(kRingTargetFrames);
+        if (cur_ring_frames > ring_hard_cap) {
+            const size_t drop_frames = cur_ring_frames - static_cast<size_t>(ring_target_frames);
             ring_buffer_.discard(drop_frames * kChannels);
             cur_ring_frames = ring_buffer_.available_read() / kChannels;
         }
 
         // Decode frames from jitter buffer into the lean ring buffer.
-        // Only allow PLC when the ring buffer actually drops below 10 ms (low-water mark),
-        // giving late packets and piggyback copies full time to arrive with 0 ms glitch!
         int decoded_this_loop = 0;
-        while (cur_ring_frames < kRingMaxFrames && decoded_this_loop < 4) {
-            const bool allow_conceal = (cur_ring_frames < kRingLowWaterFrames);
+        while (cur_ring_frames < ring_max_frames && decoded_this_loop < 4) {
+            const bool allow_conceal = (cur_ring_frames < ring_low_water_frames);
             auto pop = jitter_buffer_.pop_next(allow_conceal);
             if (pop.status == JitterBuffer::PopStatus::Wait) break;
 
@@ -405,7 +414,7 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
             if (decoded_samples > 0) {
                 const double total_frames = static_cast<double>(cur_ring_frames) +
                     static_cast<double>(jitter_buffer_.buffered_span_frames() * kFrameSamples);
-                const double total_target_frames = kRingTargetFrames +
+                const double total_target_frames = ring_target_frames +
                     (jitter_buffer_.stats().target_delay_ms * static_cast<double>(kSampleRate)) / 1000.0;
                 resampler_.update_ratio(total_frames, total_target_frames);
                 const size_t out_frames = resampler_.process_stereo(
@@ -422,7 +431,7 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
         // Update atomic stats (report total latency target = ring + jitter)
         const auto& js = jitter_buffer_.stats();
         jitter_ms_.store(js.jitter_ms, std::memory_order_relaxed);
-        target_delay_ms_.store(js.target_delay_ms + kRingTargetMs, std::memory_order_relaxed);
+        target_delay_ms_.store(js.target_delay_ms + ring_target_ms, std::memory_order_relaxed);
         recovered_frames_.store(js.recovered_by_redundancy, std::memory_order_relaxed);
         fec_used_.store(js.fec_used, std::memory_order_relaxed);
         plc_used_.store(js.plc_used, std::memory_order_relaxed);
@@ -433,6 +442,7 @@ void AudioClient::net_thread_main(std::string host, uint16_t port) {
             last_keepalive = now;
             ControlPacket ka;
             ka.type = ControlType::Keepalive;
+            ka.flags = ctrl_flags;
             ka.client_id = client_id_;
             ka.requested_latency_ms = target_latency_ms_.load(std::memory_order_relaxed);
             ka.name = device_name_;
@@ -517,11 +527,12 @@ std::string AudioClient::get_diagnostics_text() const {
         }
     }
 
-    char out[384];
+    char out[400];
     std::snprintf(out, sizeof(out),
-                  "oboe=%s %dHz burst=%d buf=%d xruns=%d | rtt=%.1fms jit=%.1fms ring=%.1fms "
+                  "link=%s oboe=%s %dHz burst=%d buf=%d xruns=%d | rtt=%.1fms jit=%.1fms ring=%.1fms "
                   "jb_span=%u target=%.1fms | rx=%llu saved=%llu plc=%llu late=%llu resets=%llu "
                   "underruns=%llu ratio=%.5f",
+                  is_usb_.load(std::memory_order_relaxed) ? "USB" : "Wi-Fi",
                   mode.c_str(), rate, burst, buf_frames, oboe_xruns,
                   s.rtt_ms, s.jitter_ms, s.buffer_ms,
                   jitter_buffer_.buffered_span_frames(), s.target_delay_ms,

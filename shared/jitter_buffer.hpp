@@ -59,12 +59,12 @@ public:
     };
 
     explicit JitterBuffer(uint32_t base_target_ms = 25, bool enable_fec = false)
-        : base_target_ms_(static_cast<double>(std::clamp<uint32_t>(base_target_ms, 10, 100))),
+        : base_target_ms_(static_cast<double>(std::clamp<uint32_t>(base_target_ms, 5, 100))),
           adaptive_target_ms_(base_target_ms_),
           enable_fec_(enable_fec) {}
 
     void set_base_target_ms(uint32_t ms) {
-        base_target_ms_ = static_cast<double>(std::clamp<uint32_t>(ms, 10, 100));
+        base_target_ms_ = static_cast<double>(std::clamp<uint32_t>(ms, 5, 100));
         if (adaptive_target_ms_ < base_target_ms_) {
             adaptive_target_ms_ = base_target_ms_;
         }
@@ -72,7 +72,8 @@ public:
 
     uint32_t target_frames() const {
         const double ms = std::clamp(adaptive_target_ms_, base_target_ms_, 100.0);
-        return static_cast<uint32_t>(std::max<long>(2, std::lround(ms / static_cast<double>(kFrameDurationMs))));
+        const long min_frames = (base_target_ms_ < 10.0) ? 1L : 2L;
+        return static_cast<uint32_t>(std::max<long>(min_frames, std::lround(ms / static_cast<double>(kFrameDurationMs))));
     }
 
     void reset() {
@@ -209,7 +210,7 @@ public:
         PopResult res;
         if (!started_) return res;
 
-        const uint32_t needed = std::max<uint32_t>(2, target_frames());
+        const uint32_t needed = std::max<uint32_t>(1, target_frames());
         if (!primed_) {
             if (buffered_span_frames() < needed) {
                 return res; // Wait until target prefill reached

@@ -301,10 +301,36 @@ void AppWindow::populate_devices() {
 }
 
 void AppWindow::populate_ips() {
+    const auto ifaces = AudioServer::get_local_interfaces();
+    std::vector<std::wstring> items;
+    items.reserve(ifaces.size());
+    for (const auto& info : ifaces) {
+        std::wstring item = ServerConfig::utf8_to_wide(info.ip) + L":" + std::to_wstring(config_.audio_port);
+        if (info.is_usb) {
+            item += L"  (USB)";
+        }
+        items.push_back(std::move(item));
+    }
+
+    const int existing_count = static_cast<int>(SendMessageW(combo_ip_, CB_GETCOUNT, 0, 0));
+    bool changed = (existing_count != static_cast<int>(items.size()));
+    if (!changed) {
+        for (int i = 0; i < existing_count; ++i) {
+            int len = static_cast<int>(SendMessageW(combo_ip_, CB_GETLBTEXTLEN, i, 0));
+            std::wstring cur(static_cast<size_t>(len > 0 ? len : 0), L'\0');
+            if (len > 0) {
+                SendMessageW(combo_ip_, CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(cur.data()));
+            }
+            if (cur != items[static_cast<size_t>(i)]) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (!changed) return;
+
     SendMessageW(combo_ip_, CB_RESETCONTENT, 0, 0);
-    const auto ips = AudioServer::get_local_ipv4_addresses();
-    for (const auto& ip : ips) {
-        std::wstring item = ServerConfig::utf8_to_wide(ip) + L":" + std::to_wstring(config_.audio_port);
+    for (const auto& item : items) {
         SendMessageW(combo_ip_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
     }
     SendMessageW(combo_ip_, CB_SETCURSEL, 0, 0);
@@ -389,6 +415,10 @@ void AppWindow::copy_selected_address() {
     if (len <= 0) return;
     std::wstring text(static_cast<size_t>(len), L'\0');
     SendMessageW(combo_ip_, CB_GETLBTEXT, idx, reinterpret_cast<LPARAM>(text.data()));
+    const size_t sp = text.find(L' ');
+    if (sp != std::wstring::npos) {
+        text.resize(sp);
+    }
 
     if (OpenClipboard(hwnd_)) {
         EmptyClipboard();
@@ -438,6 +468,12 @@ void AppWindow::refresh_dynamic_state() {
     }
     if (saved_ticks_ > 0 && --saved_ticks_ == 0) {
         settings_note_ = L"Closing this window exits AirWave.";
+    }
+
+    static int iface_ticks = 0;
+    if (++iface_ticks >= 4) {
+        iface_ticks = 0;
+        populate_ips();
     }
 
     if (tray_added_) {
@@ -539,7 +575,7 @@ void AppWindow::paint(HDC hdc) {
         SelectObject(mem, font_small_);
         SetTextColor(mem, kMuted);
         RECT r_hint = srect(38, 214, 424, 18);
-        DrawTextW(mem, L"Same Wi-Fi finds this PC automatically. Copy address for manual setup.",
+        DrawTextW(mem, L"Same Wi-Fi or USB tethering finds this PC automatically.",
                   -1, &r_hint, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // Card 2: Connected Devices
@@ -576,6 +612,7 @@ void AppWindow::paint(HDC hdc) {
                 SetTextColor(mem, kWhite);
                 RECT rn = srect(38, ry, 185, 22);
                 std::wstring wname = ServerConfig::utf8_to_wide(c.name);
+                if (c.is_usb) wname += L"  (USB)";
                 DrawTextW(mem, wname.c_str(), -1, &rn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 SelectObject(mem, font_small_);

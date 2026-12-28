@@ -56,41 +56,140 @@ uint32_t AudioServer::monotonic_ms() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-std::vector<std::string> AudioServer::get_local_ipv4_addresses() {
-    std::vector<std::string> ips;
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+bool adapter_looks_like_usb_tether(const std::string& friendly_lower,
+                                   const std::string& desc_lower,
+                                   uint32_t ip_host) {
+    const std::string combined = friendly_lower + " " + desc_lower;
+    auto has = [&](const char* tok) { return combined.find(tok) != std::string::npos; };
+
+    if (has("bluetooth") || has("hyper-v") || has("virtualbox") ||
+        has("vmware") || has("vethernet") || has("wsl") || has("loopback")) {
+        return false;
+    }
+    if (has("rndis") || has("remote ndis") || has("usb ethernet") ||
+        has("usb ncm") || has("usbnet") || has("android") || has("tether")) {
+        return true;
+    }
+    // Common Android USB tethering default subnet fallback (192.168.42.0/24)
+    if ((ip_host & 0xFFFFFF00u) == 0xC0A82A00u) {
+        return true;
+    }
+    return false;
+}
+
+bool parse_ipv4_host(const std::string& ip, uint32_t& out_host) {
+    in_addr addr = {};
+    if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) return false;
+    out_host = ntohl(addr.s_addr);
+    return true;
+}
+
+std::string format_ipv4_host(uint32_t ip_host) {
+    in_addr addr = {};
+    addr.s_addr = htonl(ip_host);
+    char str[INET_ADDRSTRLEN] = {};
+    if (inet_ntop(AF_INET, &addr, str, sizeof(str))) {
+        return std::string(str);
+    }
+    return {};
+}
+
+} // namespace
+
+std::vector<LocalInterfaceInfo> AudioServer::get_local_interfaces() {
+    std::vector<LocalInterfaceInfo> list;
     ULONG buf_len = 16384;
     std::vector<uint8_t> buf(buf_len);
     auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+    ULONG ret = GetAdaptersAddresses(AF_INET,
+                                     GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
                                      nullptr, addrs, &buf_len);
     if (ret == ERROR_BUFFER_OVERFLOW) {
         buf.resize(buf_len);
         addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+        ret = GetAdaptersAddresses(AF_INET,
+                                   GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
                                    nullptr, addrs, &buf_len);
     }
     if (ret == NO_ERROR) {
         for (auto* a = addrs; a != nullptr; a = a->Next) {
             if (a->OperStatus != IfOperStatusUp) continue;
             if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+
+            const std::string friendly = a->FriendlyName ? ServerConfig::wide_to_utf8(a->FriendlyName) : "";
+            const std::string desc = a->Description ? ServerConfig::wide_to_utf8(a->Description) : "";
+            const std::string friendly_l = to_lower_ascii(friendly);
+            const std::string desc_l = to_lower_ascii(desc);
+
             for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
                 if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
                     char str[INET_ADDRSTRLEN] = {};
                     auto* sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
                     if (inet_ntop(AF_INET, &sin->sin_addr, str, sizeof(str))) {
                         std::string s(str);
-                        if (s.rfind("169.254.", 0) != 0) {
-                            ips.push_back(std::move(s));
-                        }
+                        if (s.rfind("169.254.", 0) == 0) continue;
+
+                        const uint32_t ip_host = ntohl(sin->sin_addr.s_addr);
+                        const uint32_t prefix = std::min<uint32_t>(u->OnLinkPrefixLength, 32u);
+                        const uint32_t mask = (prefix == 0) ? 0u : (0xFFFFFFFFu << (32u - prefix));
+                        const uint32_t net = ip_host & mask;
+                        const uint32_t bcast = net | (~mask);
+
+                        LocalInterfaceInfo info;
+                        info.ip = std::move(s);
+                        info.broadcast_ip = format_ipv4_host(bcast);
+                        info.description = !desc.empty() ? desc : friendly;
+                        info.net_addr = net;
+                        info.net_mask = mask;
+                        info.is_usb = adapter_looks_like_usb_tether(friendly_l, desc_l, ip_host);
+                        list.push_back(std::move(info));
                     }
                 }
             }
         }
     }
-    if (ips.empty()) {
-        ips.push_back("127.0.0.1");
+
+    // Sort USB tethering interfaces first so users immediately see the lowest-latency address
+    std::stable_sort(list.begin(), list.end(), [](const LocalInterfaceInfo& a, const LocalInterfaceInfo& b) {
+        return a.is_usb && !b.is_usb;
+    });
+
+    if (list.empty()) {
+        LocalInterfaceInfo fb;
+        fb.ip = "127.0.0.1";
+        fb.broadcast_ip = "127.255.255.255";
+        fb.description = "Loopback";
+        list.push_back(std::move(fb));
+    }
+    return list;
+}
+
+std::vector<std::string> AudioServer::get_local_ipv4_addresses() {
+    std::vector<std::string> ips;
+    for (const auto& info : get_local_interfaces()) {
+        ips.push_back(info.ip);
     }
     return ips;
+}
+
+bool AudioServer::is_ip_on_usb_subnet(const std::string& ip) {
+    uint32_t ip_host = 0;
+    if (!parse_ipv4_host(ip, ip_host)) return false;
+    for (const auto& info : get_local_interfaces()) {
+        if (info.is_usb && info.net_mask != 0 && (ip_host & info.net_mask) == info.net_addr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void AudioServer::init_qos() {
@@ -357,19 +456,24 @@ void AudioServer::stop() {
 void AudioServer::on_audio_frames(const float* pcm, size_t frames, bool is_silence) {
     if (!running_.load(std::memory_order_acquire) || frames != kFrameSamples) return;
 
-    // Skip encoding/sending if zero clients are connected (saves CPU + 2.4 GHz airtime!)
-    size_t client_count = 0;
+    bool has_usb = false;
+    bool has_wifi = false;
     {
         std::lock_guard<std::mutex> lock(clients_mutex_);
-        client_count = clients_.size();
-    }
-    if (client_count == 0) {
-        first_packet_ = true;
-        return;
+        if (clients_.empty()) {
+            first_packet_ = true;
+            return;
+        }
+        for (const auto& c : clients_) {
+            if (c.is_usb) has_usb = true;
+            else has_wifi = true;
+        }
     }
 
-    uint8_t packet_buf[kMaxUdpPayload];
-    size_t packet_len = 0;
+    uint8_t wifi_pkt[kMaxUdpPayload];
+    size_t wifi_len = 0;
+    uint8_t usb_pkt[kMaxUdpPayload];
+    size_t usb_len = 0;
 
     {
         std::lock_guard<std::mutex> lock(encode_mutex_);
@@ -383,19 +487,7 @@ void AudioServer::on_audio_frames(const float* pcm, size_t frames, bool is_silen
 
         frames_encoded_.fetch_add(1, std::memory_order_relaxed);
 
-        // Assemble piggyback-redundant frame array: [seq, seq-1, seq-2]
-        std::array<AudioFrameRef, kMaxFramesPerPacket> refs{};
-        uint8_t frame_count = 0;
-        refs[frame_count++] = {encoded.data(), static_cast<uint16_t>(nbytes)};
-
-        const uint8_t red = std::min<uint8_t>(config_.redundancy, kMaxRedundancy);
-        if (red >= 1 && history_[0].valid) {
-            refs[frame_count++] = {history_[0].data.data(), history_[0].len};
-        }
-        if (red >= 2 && history_[1].valid) {
-            refs[frame_count++] = {history_[1].data.data(), history_[1].len};
-        }
-
+        const uint32_t ts_ms = monotonic_ms();
         uint8_t flags = AudioFlags::kFecEnabled;
         if (is_silence) flags |= AudioFlags::kSilence;
         if (first_packet_) {
@@ -403,9 +495,31 @@ void AudioServer::on_audio_frames(const float* pcm, size_t frames, bool is_silen
             first_packet_ = false;
         }
 
-        packet_len = serialize_audio_packet(
-            packet_buf, sizeof(packet_buf),
-            seq_, monotonic_ms(), flags, refs.data(), frame_count);
+        // Single-frame packet for zero-loss USB tethering (~80-100 bytes)
+        if (has_usb) {
+            AudioFrameRef single_ref = {encoded.data(), static_cast<uint16_t>(nbytes)};
+            usb_len = serialize_audio_packet(
+                usb_pkt, sizeof(usb_pkt),
+                seq_, ts_ms, flags, &single_ref, 1);
+        }
+
+        // Piggyback-redundant packet [seq, seq-1, seq-2] for Wi-Fi clients
+        if (has_wifi) {
+            std::array<AudioFrameRef, kMaxFramesPerPacket> refs{};
+            uint8_t frame_count = 0;
+            refs[frame_count++] = {encoded.data(), static_cast<uint16_t>(nbytes)};
+
+            const uint8_t red = std::min<uint8_t>(config_.redundancy, kMaxRedundancy);
+            if (red >= 1 && history_[0].valid) {
+                refs[frame_count++] = {history_[0].data.data(), history_[0].len};
+            }
+            if (red >= 2 && history_[1].valid) {
+                refs[frame_count++] = {history_[1].data.data(), history_[1].len};
+            }
+            wifi_len = serialize_audio_packet(
+                wifi_pkt, sizeof(wifi_pkt),
+                seq_, ts_ms, flags, refs.data(), frame_count);
+        }
 
         // Shift rolling redundancy history
         history_[1] = history_[0];
@@ -415,13 +529,14 @@ void AudioServer::on_audio_frames(const float* pcm, size_t frames, bool is_silen
         ++seq_;
     }
 
-    if (packet_len == 0) return;
-
     std::lock_guard<std::mutex> lock(clients_mutex_);
     for (auto& c : clients_) {
+        const uint8_t* ptr = c.is_usb ? usb_pkt : wifi_pkt;
+        const size_t len = c.is_usb ? usb_len : wifi_len;
+        if (len == 0) continue;
         const int sent = sendto(audio_sock_,
-                                reinterpret_cast<const char*>(packet_buf),
-                                static_cast<int>(packet_len), 0,
+                                reinterpret_cast<const char*>(ptr),
+                                static_cast<int>(len), 0,
                                 reinterpret_cast<const sockaddr*>(&c.addr),
                                 sizeof(c.addr));
         if (sent > 0) {
@@ -468,6 +583,9 @@ void AudioServer::control_thread_main() {
                 const uint16_t port = ntohs(from.sin_port);
 
                 if (msg.type == ControlType::Hello || msg.type == ControlType::Keepalive) {
+                    const bool client_is_usb =
+                        ((msg.flags & ControlFlags::kTransportUsb) != 0) ||
+                        is_ip_on_usb_subnet(ip_str);
                     std::lock_guard<std::mutex> lock(clients_mutex_);
                     auto it = std::find_if(clients_.begin(), clients_.end(), [&](const ClientEntry& c) {
                         return (c.client_id == msg.client_id) || (c.ip == ip_str && c.port == port);
@@ -481,10 +599,14 @@ void AudioServer::control_thread_main() {
                         entry.name = msg.name.empty() ? "Android Device" : msg.name;
                         entry.requested_latency_ms = msg.requested_latency_ms;
                         entry.last_seen = now;
-                        attach_client_qos(entry);
-                        ServerLogger::log("CLIENT_JOIN '%s' %s:%u id=0x%08X target=%ums qos_flow=%lu",
+                        entry.is_usb = client_is_usb;
+                        if (!entry.is_usb) {
+                            attach_client_qos(entry);
+                        }
+                        ServerLogger::log("CLIENT_JOIN '%s' %s:%u id=0x%08X transport=%s target=%ums qos_flow=%lu",
                                           entry.name.c_str(), entry.ip.c_str(), entry.port,
-                                          entry.client_id, entry.requested_latency_ms,
+                                          entry.client_id, entry.is_usb ? "USB" : "Wi-Fi",
+                                          entry.requested_latency_ms,
                                           static_cast<unsigned long>(entry.qos_flow_id));
                         clients_.push_back(std::move(entry));
                     } else {
@@ -495,6 +617,7 @@ void AudioServer::control_thread_main() {
                         if (!msg.name.empty()) it->name = msg.name;
                         it->requested_latency_ms = msg.requested_latency_ms;
                         it->last_seen = now;
+                        it->is_usb = client_is_usb;
                     }
                     send_ack(from);
                 } else if (msg.type == ControlType::Bye) {
@@ -553,6 +676,9 @@ void AudioServer::control_thread_main() {
 }
 
 void AudioServer::send_announce(SOCKET sock, const sockaddr_in& addr) {
+    char target_ip[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &addr.sin_addr, target_ip, sizeof(target_ip));
+
     DiscoveryPacket ann;
     ann.type = DiscoveryType::Announce;
     ann.audio_port = config_.audio_port;
@@ -561,6 +687,9 @@ void AudioServer::send_announce(SOCKET sock, const sockaddr_in& addr) {
     ann.bitrate_kbps = config_.bitrate_kbps;
     ann.redundancy = config_.redundancy;
     ann.flags = DiscoveryFlags::kActive;
+    if (is_ip_on_usb_subnet(target_ip)) {
+        ann.flags |= DiscoveryFlags::kUsbTether;
+    }
     ann.name = config_.display_name;
     {
         std::lock_guard<std::mutex> lock(clients_mutex_);
@@ -576,7 +705,19 @@ void AudioServer::send_announce(SOCKET sock, const sockaddr_in& addr) {
 }
 
 void AudioServer::send_idle_beacon(SOCKET sock) {
-    // Only send periodic broadcast beacon when idle so we never waste 2.4 GHz airtime while streaming
+    // Only send periodic beacons when idle; include every interface's directed broadcast
+    // so USB tethering (RNDIS/NCM) receives discovery announcements even when Wi-Fi is also up.
+    for (const auto& iface : get_local_interfaces()) {
+        if (!iface.broadcast_ip.empty() && iface.ip != "127.0.0.1") {
+            sockaddr_in dbcast = {};
+            dbcast.sin_family = AF_INET;
+            dbcast.sin_port = htons(config_.discovery_port);
+            if (inet_pton(AF_INET, iface.broadcast_ip.c_str(), &dbcast.sin_addr) == 1) {
+                send_announce(sock, dbcast);
+            }
+        }
+    }
+
     sockaddr_in bcast = {};
     bcast.sin_family = AF_INET;
     bcast.sin_port = htons(config_.discovery_port);
@@ -669,6 +810,7 @@ std::vector<ConnectedClientView> AudioServer::get_clients() const {
         v.packets_sent = c.packets_sent;
         v.last_seen_ms_ago = static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(now - c.last_seen).count());
+        v.is_usb = c.is_usb;
         out.push_back(std::move(v));
     }
     return out;

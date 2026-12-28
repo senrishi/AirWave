@@ -41,9 +41,15 @@ inline constexpr uint8_t kSilence      = 1u << 1;
 inline constexpr uint8_t kStreamStart  = 1u << 2;
 } // namespace AudioFlags
 
+// Control packet flags (carried in ControlPacket header flags field)
+namespace ControlFlags {
+inline constexpr uint16_t kTransportUsb = 1u << 0;
+} // namespace ControlFlags
+
 // Discovery flags
 namespace DiscoveryFlags {
-inline constexpr uint8_t kActive = 1u << 0;
+inline constexpr uint8_t kActive    = 1u << 0;
+inline constexpr uint8_t kUsbTether = 1u << 1;
 } // namespace DiscoveryFlags
 
 enum class ControlType : uint8_t {
@@ -209,6 +215,7 @@ inline bool parse_audio_packet(const uint8_t* data, size_t len, ParsedAudioPacke
 
 struct ControlPacket {
     ControlType type = ControlType::Keepalive;
+    uint16_t flags = 0;
     uint32_t client_id = 0;
     uint16_t requested_latency_ms = 35;
     std::string name;
@@ -230,7 +237,7 @@ inline size_t serialize_control_packet(uint8_t* out_buf, size_t out_cap, const C
     wire::write_bytes(p, kMagicControl.data(), 4);
     wire::write_u8(p, static_cast<uint8_t>(msg.type));
     wire::write_u8(p, kProtocolVersion);
-    wire::write_u16(p, 0);
+    wire::write_u16(p, msg.flags);
 
     switch (msg.type) {
         case ControlType::Hello:
@@ -280,6 +287,7 @@ inline bool parse_control_packet(const uint8_t* data, size_t len, ControlPacket&
 
     out = ControlPacket{};
     out.type = static_cast<ControlType>(type_raw);
+    out.flags = flags;
 
     switch (out.type) {
         case ControlType::Hello:

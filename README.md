@@ -60,6 +60,19 @@ airwave-audio/
 - If possible, connect your **PC via Ethernet** to the router so only the phone uses 2.4 GHz airtime.
 - Turn off Bluetooth on the phone while listening if you notice periodic spikes (Bluetooth shares the 2.4 GHz radio).
 
+### USB Tethering Mode (Lowest Latency)
+1. Plug your Android phone into the PC with a USB cable.
+2. On Android, open **AirWave** and tap **Enable** on the **USB Tethering** card (or open **Settings → Hotspot & tethering → USB tethering**).
+3. Wait ~2 seconds for Windows to bring up the USB Ethernet/RNDIS adapter—`AirWaveServer.exe` automatically lists it first with `(USB)`.
+4. Tap **Scan** on Android and connect to the **USB** entry.
+
+When connected over USB tethering, AirWave automatically switches to its ultra-low-latency profile:
+- **Zero-redundancy single-frame packets** (~80–100 bytes per 5 ms frame instead of piggybacking 2 extra copies)
+- **`5 ms` decoded ring cushion** (vs `15 ms` on Wi-Fi) and **`1 ms` UDP poll interval**
+- **`2× burst` Oboe hardware buffer** (vs `3× burst` on Wi-Fi)
+- **Separate saved buffer target:** `10–60 ms` (default **`15 ms`** on USB vs **`40 ms`** on Wi-Fi)
+- Skips `qWAVE` QoS and Android `WifiLock` overhead on the USB link
+
 ## Building from Source
 
 ### Windows Server (cross-compile on Linux via MinGW-w64)

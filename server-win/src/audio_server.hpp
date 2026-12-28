@@ -20,6 +20,15 @@ struct OpusEncoder;
 
 namespace airwave {
 
+struct LocalInterfaceInfo {
+    std::string ip;
+    std::string broadcast_ip;
+    std::string description;
+    uint32_t net_addr = 0;   // host byte order
+    uint32_t net_mask = 0;   // host byte order
+    bool is_usb = false;
+};
+
 struct ConnectedClientView {
     uint32_t client_id = 0;
     std::string name;
@@ -28,6 +37,7 @@ struct ConnectedClientView {
     uint16_t requested_latency_ms = 35;
     uint64_t packets_sent = 0;
     uint32_t last_seen_ms_ago = 0;
+    bool is_usb = false;
 };
 
 struct ServerStats {
@@ -56,7 +66,9 @@ public:
 
     ServerStats get_stats() const;
     std::vector<ConnectedClientView> get_clients() const;
+    static std::vector<LocalInterfaceInfo> get_local_interfaces();
     static std::vector<std::string> get_local_ipv4_addresses();
+    static bool is_ip_on_usb_subnet(const std::string& ip);
 
 private:
     struct ClientEntry {
@@ -69,6 +81,7 @@ private:
         std::chrono::steady_clock::time_point last_seen;
         uint64_t packets_sent = 0;
         uint32_t qos_flow_id = 0;
+        bool is_usb = false;
     };
 
     struct EncodedHistory {

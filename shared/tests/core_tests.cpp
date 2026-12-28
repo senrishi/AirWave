@@ -60,8 +60,9 @@ static int test_control_and_discovery_roundtrip() {
     uint8_t buf[256];
     ControlPacket hello;
     hello.type = ControlType::Hello;
+    hello.flags = ControlFlags::kTransportUsb;
     hello.client_id = 0xDEADBEEF;
-    hello.requested_latency_ms = 40;
+    hello.requested_latency_ms = 15;
     hello.name = "Pixel 8 Pro";
     size_t n = serialize_control_packet(buf, sizeof(buf), hello);
     CHECK(n > 8);
@@ -69,8 +70,9 @@ static int test_control_and_discovery_roundtrip() {
     ControlPacket parsed_c;
     CHECK(parse_control_packet(buf, n, parsed_c));
     CHECK(parsed_c.type == ControlType::Hello);
+    CHECK(parsed_c.flags == ControlFlags::kTransportUsb);
     CHECK(parsed_c.client_id == 0xDEADBEEF);
-    CHECK(parsed_c.requested_latency_ms == 40);
+    CHECK(parsed_c.requested_latency_ms == 15);
     CHECK(parsed_c.name == "Pixel 8 Pro");
 
     ControlPacket ping;
@@ -80,6 +82,7 @@ static int test_control_and_discovery_roundtrip() {
     n = serialize_control_packet(buf, sizeof(buf), ping);
     CHECK(parse_control_packet(buf, n, parsed_c));
     CHECK(parsed_c.type == ControlType::Ping);
+    CHECK(parsed_c.flags == 0);
     CHECK(parsed_c.client_id == 42);
     CHECK(parsed_c.time_us == 1234567890123ULL);
 
@@ -91,7 +94,7 @@ static int test_control_and_discovery_roundtrip() {
     ann.bitrate_kbps = 128;
     ann.client_count = 2;
     ann.redundancy = 2;
-    ann.flags = DiscoveryFlags::kActive;
+    ann.flags = DiscoveryFlags::kActive | DiscoveryFlags::kUsbTether;
     ann.name = "DESKTOP-GAMING";
     n = serialize_discovery_packet(buf, sizeof(buf), ann);
     CHECK(n > 20);
@@ -104,7 +107,7 @@ static int test_control_and_discovery_roundtrip() {
     CHECK(parsed_d.bitrate_kbps == 128);
     CHECK(parsed_d.client_count == 2);
     CHECK(parsed_d.redundancy == 2);
-    CHECK(parsed_d.flags == DiscoveryFlags::kActive);
+    CHECK(parsed_d.flags == (DiscoveryFlags::kActive | DiscoveryFlags::kUsbTether));
     CHECK(parsed_d.name == "DESKTOP-GAMING");
 
     DiscoveryPacket disc;
@@ -235,6 +238,24 @@ static int test_drift_resampler() {
     return 0;
 }
 
+static int test_jitter_buffer_usb_low_latency() {
+    JitterBuffer jb(5, /*enable_fec=*/false);
+    CHECK(jb.target_frames() == 1);
+    uint8_t frame[4] = {1, 2, 3, 4};
+    for (uint32_t seq = 0; seq < 10; ++seq) {
+        frame[0] = static_cast<uint8_t>(seq);
+        jb.update_arrival_jitter(seq * 5, seq * 5);
+        jb.insert_frame(seq, frame, 4, false);
+        auto r = jb.pop_next(false);
+        CHECK(r.status == JitterBuffer::PopStatus::HasFrame);
+        CHECK(r.seq == seq);
+        CHECK(r.data[0] == static_cast<uint8_t>(seq));
+    }
+    CHECK(jb.stats().plc_used == 0);
+    ++g_passed;
+    return 0;
+}
+
 int main() {
     if (test_audio_packet_roundtrip()) return 1;
     if (test_control_and_discovery_roundtrip()) return 1;
@@ -242,6 +263,7 @@ int main() {
     if (test_jitter_buffer_redundancy_recovery()) return 1;
     if (test_jitter_buffer_fec_and_plc()) return 1;
     if (test_drift_resampler()) return 1;
+    if (test_jitter_buffer_usb_low_latency()) return 1;
     std::printf("ALL %d CORE TESTS PASSED!\n", g_passed);
     return 0;
 }

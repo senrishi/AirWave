@@ -1,7 +1,9 @@
 package com.airwave.audio
 
 import android.content.Context
+import android.content.Intent
 import android.net.wifi.WifiManager
+import android.provider.Settings
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,17 +28,19 @@ data class DiscoveredServer(
     val clientCount: Int,
     val redundancy: Int,
     val active: Boolean,
+    val isUsb: Boolean = false,
     val lastSeenMs: Long = System.currentTimeMillis()
 ) {
     val endpoint: String get() = "$host:$audioPort"
 }
 
 /**
- * Hardened LAN discovery for 2.4 GHz / 5 GHz home Wi-Fi:
- *  - Probes 255.255.255.255, directed subnet broadcasts, and multicast 239.255.77.88
+ * Hardened LAN & USB tethering discovery:
+ *  - Probes 255.255.255.255, directed subnet broadcasts (including rndis0/usb0/ncm0),
+ *    and multicast 239.255.77.88
  *  - Falls back to an ephemeral UDP port if port 48101 is busy on Android
  *  - Strict packet validation (magic, version, type, port >= 1024, nameLen <= 64, no self/loopback)
- *  - Smart deduplication across multi-NIC/VPN PCs (same serverId+port picks same-subnet IP)
+ *  - Detects USB-tethered PCs (flag or USB subnet match) and sorts them first
  *  - Pure snapshot per scan so offline/stopped PCs disappear immediately
  */
 object ServerDiscovery {
@@ -47,6 +51,8 @@ object ServerDiscovery {
     private const val TYPE_DISCOVER: Byte = 1
     private const val TYPE_ANNOUNCE: Byte = 2
     private const val VERSION: Byte = 1
+    private const val FLAG_ACTIVE = 1
+    private const val FLAG_USB_TETHER = 2
 
     private fun buildDiscoverPacket(): ByteArray {
         return byteArrayOf(
@@ -93,7 +99,8 @@ object ServerDiscovery {
             bitrateKbps = bitrateKbps,
             clientCount = clientCount,
             redundancy = redundancy,
-            active = (flags and 1) != 0,
+            active = (flags and FLAG_ACTIVE) != 0,
+            isUsb = (flags and FLAG_USB_TETHER) != 0,
             lastSeenMs = System.currentTimeMillis()
         )
     }
@@ -101,8 +108,17 @@ object ServerDiscovery {
     private data class LocalNetworkInfo(
         val selfIps: Set<String>,
         val directedBroadcasts: List<InetAddress>,
-        val subnetPrefixes: List<Pair<Int, Int>> // (networkAddressInt, netmaskInt)
+        val subnetPrefixes: List<Pair<Int, Int>>,
+        val usbSubnets: List<Pair<Int, Int>>
     )
+
+    private fun isUsbInterfaceName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("rndis") ||
+            n.startsWith("usb") ||
+            n.startsWith("ncm") ||
+            n.startsWith("eth")
+    }
 
     private fun ipv4ToInt(addr: Inet4Address): Int {
         val b = addr.address
@@ -128,10 +144,13 @@ object ServerDiscovery {
         val selfIps = mutableSetOf<String>()
         val broadcasts = mutableListOf<InetAddress>()
         val subnets = mutableListOf<Pair<Int, Int>>()
+        val usbSubnets = mutableListOf<Pair<Int, Int>>()
         try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return LocalNetworkInfo(selfIps, broadcasts, subnets)
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+                ?: return LocalNetworkInfo(selfIps, broadcasts, subnets, usbSubnets)
             for (ni in interfaces) {
                 if (!ni.isUp || ni.isLoopback) continue
+                val isUsbIface = isUsbInterfaceName(ni.name.orEmpty())
                 for (ia in ni.interfaceAddresses) {
                     val addr = ia.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
@@ -141,20 +160,58 @@ object ServerDiscovery {
                         }
                         val prefix = ia.networkPrefixLength.toInt().coerceIn(0, 32)
                         val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
-                        subnets.add((ipv4ToInt(addr) and mask) to mask)
+                        val pair = (ipv4ToInt(addr) and mask) to mask
+                        subnets.add(pair)
+                        if (isUsbIface) {
+                            usbSubnets.add(pair)
+                        }
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return LocalNetworkInfo(selfIps, broadcasts, subnets)
+        return LocalNetworkInfo(selfIps, broadcasts, subnets, usbSubnets)
     }
 
-    private fun ipScore(ip: String, subnets: List<Pair<Int, Int>>): Int {
+    /** Returns true if an Android USB tethering interface (rndis/usb/ncm/eth) is currently up. */
+    fun isUsbTetheringActive(): Boolean = inspectLocalNetworks().usbSubnets.isNotEmpty()
+
+    /** Returns true if `host` belongs to a local USB tethering subnet (or default 192.168.42.x). */
+    fun isHostOnUsb(host: String): Boolean {
+        val ipInt = ipStringToInt(host.trim()) ?: return false
+        val usbSubnets = inspectLocalNetworks().usbSubnets
+        if (usbSubnets.any { (net, mask) -> mask != 0 && (ipInt and mask) == net }) {
+            return true
+        }
+        return false
+    }
+
+    fun openTetheringSettings(context: Context) {
+        val intents = listOf(
+            Intent("android.settings.TETHER_SETTINGS"),
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (intent in intents) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun ipScore(
+        ip: String,
+        subnets: List<Pair<Int, Int>>,
+        usbSubnets: List<Pair<Int, Int>>
+    ): Int {
         val ipInt = ipStringToInt(ip) ?: return 0
+        // Strongly prefer direct USB tethering link if PC is reachable over both USB and Wi-Fi
+        if (usbSubnets.any { (net, mask) -> mask != 0 && (ipInt and mask) == net }) return 4
         // Prefer same subnet as the Android phone's active Wi-Fi interface
         if (subnets.any { (net, mask) -> mask != 0 && (ipInt and mask) == net }) return 3
-        // Next prefer standard private RFC1918 LAN ranges
         val b0 = (ipInt ushr 24) and 0xFF
         val b1 = (ipInt ushr 16) and 0xFF
         if (b0 == 192 && b1 == 168) return 2
@@ -162,30 +219,35 @@ object ServerDiscovery {
         return 0
     }
 
-    /**
-     * Deduplicate discovered servers:
-     *  1. Collapse identical host:audioPort entries
-     *  2. Collapse multi-NIC/VPN duplicates sharing the same serverId + audioPort + name,
-     *     preferring the IP on the phone's local Wi-Fi subnet.
-     */
     private fun deduplicate(
         candidates: List<DiscoveredServer>,
-        subnets: List<Pair<Int, Int>>
+        subnets: List<Pair<Int, Int>>,
+        usbSubnets: List<Pair<Int, Int>>
     ): List<DiscoveredServer> {
         val byEndpoint = linkedMapOf<String, DiscoveredServer>()
         for (s in candidates) {
-            byEndpoint[s.endpoint] = s
+            val ipInt = ipStringToInt(s.host)
+            val onUsbSubnet = ipInt != null &&
+                usbSubnets.any { (net, mask) -> mask != 0 && (ipInt and mask) == net }
+            val tagged = if (onUsbSubnet && !s.isUsb) s.copy(isUsb = true) else s
+            byEndpoint[tagged.endpoint] = tagged
         }
 
         val byIdentity = linkedMapOf<String, DiscoveredServer>()
         for (s in byEndpoint.values) {
             val identityKey = "${s.serverId}:${s.audioPort}:${s.name.lowercase()}"
             val existing = byIdentity[identityKey]
-            if (existing == null || ipScore(s.host, subnets) > ipScore(existing.host, subnets)) {
+            if (existing == null ||
+                ipScore(s.host, subnets, usbSubnets) > ipScore(existing.host, subnets, usbSubnets)
+            ) {
                 byIdentity[identityKey] = s
             }
         }
-        return byIdentity.values.sortedWith(compareBy({ it.name.lowercase() }, { it.host }))
+        return byIdentity.values.sortedWith(
+            compareByDescending<DiscoveredServer> { it.isUsb }
+                .thenBy { it.name.lowercase() }
+                .thenBy { it.host }
+        )
     }
 
     suspend fun scan(context: Context, timeoutMs: Int = 1200): List<DiscoveredServer> =
@@ -205,7 +267,6 @@ object ServerDiscovery {
             var joinedGroup: InetAddress? = null
 
             try {
-                // Prefer binding 48101 to also catch idle beacons; fall back to ephemeral port if busy
                 socket = try {
                     MulticastSocket(null).apply {
                         reuseAddress = true
@@ -230,9 +291,9 @@ object ServerDiscovery {
 
                 val req = buildDiscoverPacket()
                 val targets = linkedSetOf<InetAddress>()
+                targets.addAll(netInfo.directedBroadcasts)
                 targets.add(InetAddress.getByName("255.255.255.255"))
                 targets.add(InetAddress.getByName(MULTICAST_GROUP))
-                targets.addAll(netInfo.directedBroadcasts)
 
                 fun sendProbes() {
                     for (addr in targets) {
@@ -285,7 +346,7 @@ object ServerDiscovery {
                 } catch (_: Exception) {
                 }
             }
-            deduplicate(collected, netInfo.subnetPrefixes)
+            deduplicate(collected, netInfo.subnetPrefixes, netInfo.usbSubnets)
         }
 
     /** Parse pasted "host:port" or plain host string cleanly. */

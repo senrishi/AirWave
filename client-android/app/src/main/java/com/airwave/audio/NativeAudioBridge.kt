@@ -26,7 +26,7 @@ object NativeAudioBridge {
         System.loadLibrary("airwave_client")
     }
 
-    external fun start(host: String, port: Int, deviceName: String, targetLatencyMs: Int): Boolean
+    external fun start(host: String, port: Int, deviceName: String, targetLatencyMs: Int, isUsb: Boolean): Boolean
     external fun stop()
     external fun setTargetLatencyMs(ms: Int)
     external fun setVolume(vol: Float)

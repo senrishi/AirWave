@@ -20,4 +20,8 @@ class SettingsStore(context: Context) {
     var targetLatencyMs: Int
         get() = prefs.getInt("target_latency_ms", 40).coerceIn(20, 100)
         set(value) = prefs.edit().putInt("target_latency_ms", value.coerceIn(20, 100)).apply()
+
+    var usbTargetLatencyMs: Int
+        get() = prefs.getInt("usb_target_latency_ms", 15).coerceIn(10, 60)
+        set(value) = prefs.edit().putInt("usb_target_latency_ms", value.coerceIn(10, 60)).apply()
 }

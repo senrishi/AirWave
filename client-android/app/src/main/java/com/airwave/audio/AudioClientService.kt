@@ -14,9 +14,8 @@ import android.os.PowerManager
 import java.util.concurrent.Executors
 
 /**
- * Foreground service that keeps the 2.4 GHz Wi-Fi radio awake (WIFI_MODE_FULL_LOW_LATENCY)
- * and prevents CPU sleep while streaming. All native start/stop calls run on a background
- * executor so the Android UI thread never stalls.
+ * Foreground service that keeps the CPU awake (and Wi-Fi low-latency lock when on Wi-Fi)
+ * while streaming. All native start/stop calls run on a background executor so the UI stays smooth.
  */
 class AudioClientService : Service() {
 
@@ -37,6 +36,7 @@ class AudioClientService : Service() {
                 isServiceRunning = false
                 currentServerLabel = ""
                 currentEndpoint = ""
+                currentIsUsb = false
                 worker.execute {
                     stopStreamingSync()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -48,22 +48,25 @@ class AudioClientService : Service() {
                 val host = intent.getStringExtra(EXTRA_HOST) ?: return START_NOT_STICKY
                 val port = intent.getIntExtra(EXTRA_PORT, 48100)
                 val serverName = intent.getStringExtra(EXTRA_SERVER_NAME).orEmpty().ifBlank { "$host:$port" }
-                val latencyMs = intent.getIntExtra(EXTRA_LATENCY_MS, 40)
+                val isUsb = intent.getBooleanExtra(EXTRA_IS_USB, false)
+                val latencyMs = intent.getIntExtra(EXTRA_LATENCY_MS, if (isUsb) 15 else 40)
 
-                startForeground(NOTIFICATION_ID, buildNotification(serverName))
+                startForeground(NOTIFICATION_ID, buildNotification(serverName, isUsb))
                 isServiceRunning = true
                 currentServerLabel = serverName
                 currentEndpoint = "$host:$port"
+                currentIsUsb = isUsb
 
                 val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
                 worker.execute {
-                    acquireLocks()
-                    val ok = NativeAudioBridge.start(host, port, deviceName, latencyMs)
+                    acquireLocks(isUsb)
+                    val ok = NativeAudioBridge.start(host, port, deviceName, latencyMs, isUsb)
                     if (!ok) {
                         releaseLocks()
                         isServiceRunning = false
                         currentServerLabel = ""
                         currentEndpoint = ""
+                        currentIsUsb = false
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
@@ -85,23 +88,28 @@ class AudioClientService : Service() {
         isServiceRunning = false
         currentServerLabel = ""
         currentEndpoint = ""
+        currentIsUsb = false
     }
 
     @Suppress("DEPRECATION")
-    private fun acquireLocks() {
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    private fun acquireLocks(isUsb: Boolean) {
+        if (!isUsb) {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "AirWave::LowLatencyWifi")?.apply {
+                    setReferenceCounted(false)
+                }
             }
-            wifiLock = wm?.createWifiLock(mode, "AirWave::LowLatencyWifi")?.apply {
-                setReferenceCounted(false)
+            if (wifiLock?.isHeld == false) {
+                try { wifiLock?.acquire() } catch (_: Exception) {}
             }
-        }
-        if (wifiLock?.isHeld == false) {
-            try { wifiLock?.acquire() } catch (_: Exception) {}
+        } else {
+            try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
         }
 
         if (wakeLock == null) {
@@ -127,13 +135,13 @@ class AudioClientService : Service() {
             "AirWave Audio Stream",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps PC audio streaming active with low Wi-Fi latency"
+            description = "Keeps PC audio streaming active with low latency"
             setShowBadge(false)
         }
         nm.createNotificationChannel(ch)
     }
 
-    private fun buildNotification(serverName: String): Notification {
+    private fun buildNotification(serverName: String, isUsb: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -144,10 +152,11 @@ class AudioClientService : Service() {
             Intent(this, AudioClientService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val mode = if (isUsb) "USB" else "Wi-Fi"
 
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("AirWave Streaming")
+            .setContentTitle("AirWave Streaming ($mode)")
             .setContentText("Connected to $serverName")
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -162,6 +171,7 @@ class AudioClientService : Service() {
         const val EXTRA_PORT = "port"
         const val EXTRA_SERVER_NAME = "server_name"
         const val EXTRA_LATENCY_MS = "latency_ms"
+        const val EXTRA_IS_USB = "is_usb"
 
         private const val CHANNEL_ID = "airwave_playback"
         private const val NOTIFICATION_ID = 7701
@@ -169,17 +179,27 @@ class AudioClientService : Service() {
         @Volatile var isServiceRunning: Boolean = false
         @Volatile var currentServerLabel: String = ""
         @Volatile var currentEndpoint: String = ""
+        @Volatile var currentIsUsb: Boolean = false
 
-        fun start(context: Context, host: String, port: Int, serverName: String, latencyMs: Int) {
+        fun start(
+            context: Context,
+            host: String,
+            port: Int,
+            serverName: String,
+            latencyMs: Int,
+            isUsb: Boolean
+        ) {
             isServiceRunning = true
             currentServerLabel = serverName
             currentEndpoint = "$host:$port"
+            currentIsUsb = isUsb
             val intent = Intent(context, AudioClientService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_HOST, host)
                 putExtra(EXTRA_PORT, port)
                 putExtra(EXTRA_SERVER_NAME, serverName)
                 putExtra(EXTRA_LATENCY_MS, latencyMs)
+                putExtra(EXTRA_IS_USB, isUsb)
             }
             context.startForegroundService(intent)
         }
@@ -188,6 +208,7 @@ class AudioClientService : Service() {
             isServiceRunning = false
             currentServerLabel = ""
             currentEndpoint = ""
+            currentIsUsb = false
             val intent = Intent(context, AudioClientService::class.java).apply {
                 action = ACTION_STOP
             }

@@ -20,13 +20,14 @@ extern "C" {
 JNIEXPORT jboolean JNICALL
 Java_com_airwave_audio_NativeAudioBridge_start(
     JNIEnv* env, jobject,
-    jstring host, jint port, jstring deviceName, jint targetLatencyMs)
+    jstring host, jint port, jstring deviceName, jint targetLatencyMs, jboolean isUsb)
 {
     return g_client.start(
         jstring_to_std(env, host),
         static_cast<uint16_t>(port),
         jstring_to_std(env, deviceName),
-        static_cast<uint16_t>(targetLatencyMs)) ? JNI_TRUE : JNI_FALSE;
+        static_cast<uint16_t>(targetLatencyMs),
+        isUsb == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
